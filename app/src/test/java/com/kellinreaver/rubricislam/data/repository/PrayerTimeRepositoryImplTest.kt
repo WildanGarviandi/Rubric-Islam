@@ -24,6 +24,9 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -141,6 +144,52 @@ class PrayerTimeRepositoryImplTest {
             assertEquals(LocationModel(21.4225, 39.8262), item)
             cancelAndIgnoreRemainingEvents()
         }
+    }
+
+    @Test
+    fun `getCurrentLocation emits last known location before live updates`() = runTest {
+        val lastLocation = Location("test").apply {
+            latitude = 21.4225
+            longitude = 39.8262
+        }
+        val fakeTask: Task<Location> = mockk(relaxed = true)
+        every { fusedLocationClient.lastLocation } returns fakeTask
+        every {
+            fakeTask.addOnSuccessListener(
+                any<com.google.android.gms.tasks.OnSuccessListener<in Location>>()
+            )
+        } answers {
+            val listener = firstArg<com.google.android.gms.tasks.OnSuccessListener<in Location>>()
+            listener.onSuccess(lastLocation)
+            fakeTask
+        }
+
+        val capturedCallback = slot<LocationCallback>()
+        every {
+            fusedLocationClient.requestLocationUpdates(
+                any<LocationRequest>(),
+                capture(capturedCallback),
+                any<Looper>()
+            )
+        } returns Tasks.forResult(null)
+
+        val emitted = mutableListOf<LocationModel>()
+        val collectorJob: Job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            repository.getCurrentLocation().collect { emitted += it }
+        }
+
+        // A live update arrives after the immediate last-known-location emission.
+        val update = Location("gps").apply {
+            latitude = 24.7136
+            longitude = 46.6753
+        }
+        capturedCallback.captured.onLocationResult(LocationResult.create(listOf(update)))
+
+        assertEquals(2, emitted.size)
+        assertEquals(LocationModel(21.4225, 39.8262), emitted[0])
+        assertEquals(LocationModel(24.7136, 46.6753), emitted[1])
+
+        collectorJob.cancelAndJoin()
     }
 
     @Test
@@ -531,7 +580,7 @@ class PrayerTimeRepositoryImplTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun `getPrayerTimes queries DAO with date in dd-MM-yyyy format`() = runTest {
+    fun `getPrayerTimes queries DAO with today's date in dd-MM-yyyy format`() = runTest {
         stubDaoForDate(null)
         coEvery {
             apiService.getPrayerTimesByCoords(lat = any(), lon = any(), method = any())
@@ -544,10 +593,11 @@ class PrayerTimeRepositoryImplTest {
 
         val queriedDate = slot<String>()
         verify { prayerTimeDao.getPrayerTimesForDate(capture(queriedDate)) }
-        val date = queriedDate.captured
-        assertTrue(
-            "Expected dd-MM-yyyy but got '$date'",
-            date.matches(Regex("""\d{2}-\d{2}-\d{4}"""))
+        val expectedToday = SimpleDateFormat("dd-MM-yyyy", Locale.getDefault()).format(Date())
+        assertEquals(
+            "DAO should be queried with today's date in dd-MM-yyyy format",
+            expectedToday,
+            queriedDate.captured
         )
     }
 

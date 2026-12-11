@@ -3,12 +3,16 @@ package com.kellinreaver.rubricislam.data.sensor
 import android.content.Context
 import android.hardware.Sensor
 import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -70,6 +74,56 @@ class CompassSensorManagerTest {
     }
 
     @Test
+    fun `startListening skips registration when sensor is missing`() {
+        val sensorManager: SensorManager = mockk(relaxed = true)
+        every { sensorManager.getDefaultSensor(any()) } returns null
+
+        compassWith(sensorManager).startListening()
+
+        verify(exactly = 0) {
+            sensorManager.registerListener(
+                any<SensorEventListener>(),
+                any<Sensor>(),
+                any<Int>()
+            )
+        }
+    }
+
+    @Test
+    fun `heading reflects east-facing device`() = runTest {
+        val compassManager = CompassSensorManager(context)
+
+        // Flat device, top edge pointing east: north field lies along device -x
+        sendSensorEvent(compassManager, Sensor.TYPE_ACCELEROMETER, floatArrayOf(0f, 0f, 9.81f))
+        sendSensorEvent(compassManager, Sensor.TYPE_MAGNETIC_FIELD, floatArrayOf(-25f, 0f, -41f))
+
+        val heading = compassManager.deviceHeading.first()
+        assertTrue("expected ~90 but was $heading", heading in 85f..95f)
+    }
+
+    @Test
+    fun `sub-threshold heading change is suppressed`() = runTest {
+        val compassManager = CompassSensorManager(context)
+        sendSensorEvent(compassManager, Sensor.TYPE_ACCELEROMETER, floatArrayOf(0f, 0f, 9.81f))
+        sendSensorEvent(compassManager, Sensor.TYPE_MAGNETIC_FIELD, floatArrayOf(-25f, 0f, -41f))
+        val first = compassManager.deviceHeading.first()
+
+        // Rotate field ~0.17 degrees: below the 0.5 degree jitter threshold
+        val theta = 0.003
+        sendSensorEvent(
+            compassManager,
+            Sensor.TYPE_MAGNETIC_FIELD,
+            floatArrayOf(
+                -25f * cos(theta).toFloat(),
+                -25f * sin(theta).toFloat(),
+                -41f
+            )
+        )
+
+        assertEquals(first, compassManager.deviceHeading.first())
+    }
+
+    @Test
     fun `onSensorChanged updates device heading`() = runTest {
         val compassManager = CompassSensorManager(context)
 
@@ -79,6 +133,14 @@ class CompassSensorManagerTest {
 
         val heading = compassManager.deviceHeading.first()
         assertTrue(heading in 0.0f..360.0f)
+    }
+
+    private fun compassWith(sensorManager: SensorManager): CompassSensorManager {
+        val compassManager = CompassSensorManager(context)
+        val field = CompassSensorManager::class.java.getDeclaredField("sensorManager")
+        field.isAccessible = true
+        field.set(compassManager, sensorManager)
+        return compassManager
     }
 
     private fun sendSensorEvent(listener: CompassSensorManager, type: Int, values: FloatArray) {
